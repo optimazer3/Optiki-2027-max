@@ -1,0 +1,17 @@
+[Unit]
+Description=Optiki 2027 MAX bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+DynamicUser=yes
+StateDirectory=optiki-max
+WorkingDirectory=/opt/optiki-max
+LoadCredential=max-config:/etc/optiki-max/config.json
+ExecStart=/usr/bin/python3 -u /opt/optiki-max/max_bot.py serve --config %d/max-config --database /var/lib/optiki-max/support.sqlite3
+Restart=on-failure
+RestartSec=5
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
