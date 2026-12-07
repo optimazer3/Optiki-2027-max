@@ -10,7 +10,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $server = 'root@' + $serverIp
 $remoteDir = '/root/optiki-max-upload-' + [Guid]::NewGuid().ToString('N')
-$files = @('max_bot.py', 'optiki-max.service', 'install-server.sh')
+$files = @('max_bot.py', 'max-api-ca.pem', 'optiki-max.service', 'install-server.sh')
 $ssh = (Get-Command ssh.exe -ErrorAction Stop).Source
 $scp = (Get-Command scp.exe -ErrorAction Stop).Source
 
@@ -38,7 +38,7 @@ finally {
     Pop-Location
 }
 
-& $ssh -t -o ConnectTimeout=10 -o StrictHostKeyChecking=yes $server "cd $remoteDir && bash ./install-server.sh $webhookHost $serverIp && rm -- max_bot.py optiki-max.service install-server.sh && cd /root && rmdir -- $remoteDir"
+& $ssh -t -o ConnectTimeout=10 -o StrictHostKeyChecking=yes $server "cd $remoteDir && bash ./install-server.sh $webhookHost $serverIp && rm -- max_bot.py max-api-ca.pem optiki-max.service install-server.sh && cd /root && rmdir -- $remoteDir"
 if ($LASTEXITCODE -ne 0) {
     throw "Installation stopped. See the server message above. Files copied to $remoteDir remain on the VPS."
 }

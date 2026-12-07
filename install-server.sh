@@ -74,9 +74,7 @@ if ((${#missing[@]})); then
     DEBIAN_FRONTEND=noninteractive apt-get install -y "${missing[@]}"
 fi
 python3 -c 'import sys; sys.exit(sys.version_info < (3, 9))' || fail 'Нужен Python 3.9 или новее.'
-api_status=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' --connect-timeout 8 --max-time 12 \
-    https://platform-api2.max.ru/me) || fail 'VPS не смог установить защищённое соединение с MAX. Проверь доступ к platform-api2.max.ru и доверенные корневые сертификаты Минцифры.'
-[[ $api_status == 401 || $api_status == 403 ]] || fail "MAX API вернул неожиданный статус без токена: $api_status"
+python3 max_bot.py check-api
 
 repo_dir=/opt/optiki-max-src
 repo_url=https://github.com/optimazer3/Optiki-2027-max.git
@@ -89,6 +87,7 @@ hook_url="https://${host}/max/webhook"
 config=/etc/optiki-max/config.json
 install -d -m 0755 /opt/optiki-max
 install -d -m 0700 /etc/optiki-max
+install -m 0644 max-api-ca.pem /opt/optiki-max/max-api-ca.pem
 install -m 0644 max_bot.py /opt/optiki-max/max_bot.py
 if [[ -f $config ]]; then
     python3 - "$config" "$hook_url" <<'PY'

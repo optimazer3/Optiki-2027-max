@@ -37,7 +37,7 @@ sudo bash /opt/optiki-max-src/update-server.sh
 
 ## Ручное подключение к существующему HTTPS-сайту
 
-Понадобятся Python 3.9+, systemd с поддержкой `LoadCredential`, действующий HTTPS-адрес на сервере и токен бота. Проверьте доступ сервера к `platform-api2.max.ru` и наличие доверенного сертификата Минцифры, если этого требует TLS-подключение. [Документация MAX](https://dev.max.ru/docs-api/).
+Понадобятся Python 3.9+, systemd с поддержкой `LoadCredential`, действующий HTTPS-адрес на сервере и токен бота. Проверьте доступ сервера к `platform-api2.max.ru` командой `python3 max_bot.py check-api`. Клиент MAX загружает сертификаты НУЦ Минцифры из `max-api-ca.pem` для своего HTTPS-соединения. Эти сертификаты опубликованы на [Госуслугах](https://www.gosuslugi.ru/crt). [Документация MAX](https://dev.max.ru/docs-api/).
 
 1. Создайте закрытую группу «Оптики 2027 — организаторы». Пригласите сотрудников, которым нужна переписка, и добавьте бота администратором. Команду подключения отправляет владелец группы.
 2. Клонируйте репозиторий в `/opt/optiki-max-src` и выполните команды из этого каталога. Подставьте адрес вида `https://ваш-домен.ru/max/webhook`. Скрипт запросит токен с отключённым отображением и выдаст команду для подключения группы. Сохраните её до завершения настройки.
@@ -45,7 +45,7 @@ sudo bash /opt/optiki-max-src/update-server.sh
    ```sh
    sudo install -d -m 0755 /opt/optiki-max
    sudo install -d -m 0700 /etc/optiki-max
-   sudo install -m 0644 max_bot.py /opt/optiki-max/max_bot.py
+   sudo install -m 0644 max_bot.py max-api-ca.pem /opt/optiki-max/
    sudo install -m 0644 optiki-max.service /etc/systemd/system/optiki-max.service
    sudo python3 /opt/optiki-max/max_bot.py configure --config /etc/optiki-max/config.json
    sudo systemctl daemon-reload

@@ -6,6 +6,7 @@ import logging
 import os
 import secrets
 import sqlite3
+import ssl
 import threading
 import time
 from contextlib import closing
@@ -13,10 +14,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 
 
 API_URL = "https://platform-api2.max.ru"
+API_CA_BUNDLE = Path(__file__).with_name("max-api-ca.pem")
 BOT_USERNAME = "se13426878_1_bot"
 WEBHOOK_PATH = "/max/webhook"
 UPDATES = ["bot_started", "message_created"]
@@ -42,22 +44,29 @@ class NoRedirect(HTTPRedirectHandler):
 class MaxAPI:
     def __init__(self, token):
         self.token = token
-        self.opener = build_opener(NoRedirect())
+        tls = ssl.create_default_context()
+        tls.load_verify_locations(cafile=API_CA_BUNDLE)
+        # Build through the intermediate to the root, including on Python 3.13+.
+        if hasattr(ssl, "VERIFY_X509_PARTIAL_CHAIN"):
+            tls.verify_flags &= ~ssl.VERIFY_X509_PARTIAL_CHAIN
+        self.opener = build_opener(NoRedirect(), HTTPSHandler(context=tls))
         self.next_send = 0.0
 
     def request(self, path, payload=None):
         data = None if payload is None else json.dumps(payload).encode("utf-8")
-        request = Request(API_URL + path, data=data, headers={
-            "Authorization": self.token,
-            "Content-Type": "application/json",
-        })
+        headers = {"Content-Type": "application/json"}
+        if self.token:
+            headers["Authorization"] = self.token
+        request = Request(API_URL + path, data=data, headers=headers)
         try:
             with self.opener.open(request, timeout=7) as response:
                 result = json.load(response)
         except HTTPError as error:
             error.close()
             raise MaxError(path, error.code) from None
-        except (URLError, OSError, ValueError):
+        except URLError as error:
+            raise MaxError(path, str(error.reason)) from None
+        except (OSError, ValueError):
             raise MaxError(path, "ошибка соединения или ответа") from None
         if not isinstance(result, dict) or result.get("success") is False:
             raise MaxError(path, "запрос отклонён")
@@ -336,6 +345,15 @@ def check_profile(api):
         raise ValueError(f"Токен должен принадлежать боту @{BOT_USERNAME}.")
 
 
+def check_api():
+    try:
+        MaxAPI("").request("/me")
+    except MaxError as error:
+        if error.status not in (401, 403):
+            raise
+    print("HTTPS-соединение с MAX API проверено.")
+
+
 def subscribe(api, settings):
     check_profile(api)
     subscriptions = api.request("/subscriptions").get("subscriptions") or []
@@ -348,13 +366,16 @@ def subscribe(api, settings):
 
 def main():
     parser = argparse.ArgumentParser(description="Бот конференции «Оптики 2027» для MAX")
-    parser.add_argument("command", choices=("configure", "serve", "subscribe"))
+    parser.add_argument("command", choices=("check-api", "configure", "serve", "subscribe"))
     parser.add_argument("--config", default=Path("config.json"), type=Path)
     parser.add_argument("--database", default=Path("max-support.sqlite3"), type=Path)
     parser.add_argument("--port", default=8097, type=int)
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     try:
+        if args.command == "check-api":
+            check_api()
+            return
         if args.command == "configure":
             configure(args.config)
             return
