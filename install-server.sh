@@ -15,8 +15,10 @@ systemd_version=$(systemctl --version | awk 'NR == 1 {print $2}')
 [[ $systemd_version =~ ^[0-9]+$ && $systemd_version -ge 247 ]] || fail 'Сервису требуется systemd версии 247 или новее.'
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 
-actual_ip=$({ getent ahostsv4 "$host" || true; } | awk '{print $1}' | sort -u)
-[[ $actual_ip == "$expected_ip" ]] || fail "DNS на сервере указывает на другой адрес: $actual_ip"
+# getent also sees the VPS hostname's local loopback entry from /etc/hosts.
+actual_ip=$({ getent ahostsv4 "$host" || true; } | awk '$1 !~ /^127[.]/ {print $1}' | sort -u)
+[[ $actual_ip == "$expected_ip" ]] ||
+    fail "Адреса $host на сервере: ${actual_ip:-пустой результат}. Ожидается $expected_ip."
 
 nginx_site=/etc/nginx/conf.d/optiki-max.conf
 marker='# Optiki 2027 MAX installer'
