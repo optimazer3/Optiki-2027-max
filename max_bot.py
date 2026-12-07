@@ -269,6 +269,8 @@ def webhook_handler(bot, secret):
         def respond(self, status):
             self.send_response(status)
             self.send_header("Content-Length", "0")
+            if self.command == "POST" and self.path == WEBHOOK_PATH:
+                self.send_header("X-Optiki-Max-Webhook", "ready")
             self.end_headers()
 
         def do_GET(self):

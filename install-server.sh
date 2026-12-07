@@ -20,18 +20,31 @@ actual_ip=$({ getent ahostsv4 "$host" || true; } | awk '$1 !~ /^127[.]/ {print $
 [[ $actual_ip == "$expected_ip" ]] ||
     fail "Адреса $host на сервере: ${actual_ip:-пустой результат}. Ожидается $expected_ip."
 
+listeners=$(ss -H -ltnp '( sport = :80 or sport = :443 )')
+proxy=nginx
+if [[ -n $listeners ]] && ! grep -qvF '"caddy"' <<< "$listeners"; then
+    proxy=caddy
+elif [[ -n $listeners ]] && grep -qvF '"nginx"' <<< "$listeners"; then
+    printf '%s\n' "$listeners" >&2
+    fail 'Порты 80 и 443 обслуживает другой веб-сервер. Проверь его конфигурацию.'
+fi
+
 nginx_site=/etc/nginx/conf.d/optiki-max.conf
+caddy_file=/etc/caddy/Caddyfile
 marker='# Optiki 2027 MAX installer'
-if [[ -e $nginx_site || -L $nginx_site ]]; then
+caddy_marker="$marker ($host)"
+if [[ $proxy == caddy ]]; then
+    command -v caddy >/dev/null && systemctl is-active --quiet caddy && [[ -f $caddy_file && ! -L $caddy_file ]] ||
+        fail 'Для автоматической настройки нужен активный сервис caddy с файлом /etc/caddy/Caddyfile.'
+    caddy_start=$(systemctl show caddy -p ExecStart --value)
+    caddy_reload=$(systemctl show caddy -p ExecReload --value)
+    [[ $caddy_start == *"--config $caddy_file "* && $caddy_reload == *"--config $caddy_file "* ]] ||
+        fail 'Сервис Caddy использует нестандартную конфигурацию. Проверь: systemctl show caddy -p ExecStart -p ExecReload'
+elif [[ -e $nginx_site || -L $nginx_site ]]; then
     [[ -f $nginx_site && ! -L $nginx_site && $(head -n 1 "$nginx_site") == "$marker" ]] ||
         fail "Найден существующий файл $nginx_site. Его конфигурацию нужно проверить вручную."
 fi
-
-listeners=$(ss -H -ltnp '( sport = :80 or sport = :443 )')
-if [[ -n $listeners ]] && grep -qvF '"nginx"' <<< "$listeners"; then
-    fail 'Порт 80 или 443 уже занят другим веб-сервером. Нужна проверка его конфигурации.'
-fi
-if command -v nginx >/dev/null; then
+if [[ $proxy == nginx ]] && command -v nginx >/dev/null; then
     nginx_dump=$(nginx -T 2>&1) || fail "$nginx_dump"
     if awk -v host="$host" -v managed="$nginx_site" '
         /^# configuration file / { file = $4; sub(/:$/, "", file) }
@@ -50,8 +63,10 @@ fi
 
 missing=()
 command -v python3 >/dev/null || missing+=(python3)
-command -v nginx >/dev/null || missing+=(nginx)
-command -v certbot >/dev/null || missing+=(certbot)
+if [[ $proxy == nginx ]]; then
+    command -v nginx >/dev/null || missing+=(nginx)
+    command -v certbot >/dev/null || missing+=(certbot)
+fi
 command -v curl >/dev/null || missing+=(curl)
 command -v git >/dev/null || missing+=(git)
 if ((${#missing[@]})); then
@@ -88,14 +103,7 @@ else
     printf '%s\n' "$hook_url" | python3 /opt/optiki-max/max_bot.py configure --config "$config"
 fi
 
-webroot=/var/www/optiki-max-acme
-certdir="/etc/letsencrypt/live/$host"
-install -d -m 0755 "$webroot"
-staged_site=$(mktemp)
-backup_site=$(mktemp)
-trap 'rm -f -- "$staged_site" "$backup_site"' EXIT
-
-apply_site() {
+apply_nginx_site() {
     local had_site=0
     if [[ -f $nginx_site ]]; then cp -- "$nginx_site" "$backup_site"; had_site=1; fi
     install -m 0644 "$staged_site" "$nginx_site"
@@ -109,7 +117,15 @@ apply_site() {
     fi
 }
 
-cat > "$staged_site" <<NGINX
+configure_nginx() (
+    webroot=/var/www/optiki-max-acme
+    certdir="/etc/letsencrypt/live/$host"
+    install -d -m 0755 "$webroot"
+    staged_site=$(mktemp)
+    backup_site=$(mktemp)
+    trap 'rm -f -- "$staged_site" "$backup_site"' EXIT
+
+    cat > "$staged_site" <<NGINX
 $marker
 server {
     listen 80;
@@ -119,12 +135,12 @@ server {
 }
 NGINX
 
-if [[ ! -s $certdir/fullchain.pem || ! -s $certdir/privkey.pem ]]; then
-    apply_site
-    certbot certonly --webroot -w "$webroot" --cert-name "$host" -d "$host" --keep-until-expiring
-fi
+    if [[ ! -s $certdir/fullchain.pem || ! -s $certdir/privkey.pem ]]; then
+        apply_nginx_site
+        certbot certonly --webroot -w "$webroot" --cert-name "$host" -d "$host" --keep-until-expiring
+    fi
 
-cat >> "$staged_site" <<NGINX
+    cat >> "$staged_site" <<NGINX
 server {
     listen 443 ssl;
     server_name $host;
@@ -140,6 +156,45 @@ server {
 }
 NGINX
 
+    apply_nginx_site
+    install -d -m 0755 /etc/letsencrypt/renewal-hooks/deploy
+    printf '#!/bin/sh\nnginx -t && systemctl reload nginx\n' > /etc/letsencrypt/renewal-hooks/deploy/optiki-max-nginx
+    chmod 0755 /etc/letsencrypt/renewal-hooks/deploy/optiki-max-nginx
+)
+
+configure_caddy() (
+    if grep -Fxq -- "$caddy_marker" "$caddy_file"; then
+        caddy validate --config "$caddy_file" --adapter caddyfile
+        systemctl reload caddy
+        return
+    fi
+
+    backup_caddy=$(mktemp /etc/caddy/.Caddyfile.optiki-max-backup.XXXXXXXX)
+    staged_caddy=$(mktemp /etc/caddy/.Caddyfile.optiki-max-new.XXXXXXXX)
+    trap 'rm -f -- "$staged_caddy" "$backup_caddy"' EXIT
+    cp -p -- "$caddy_file" "$backup_caddy"
+    cp -p -- "$caddy_file" "$staged_caddy"
+    cat >> "$staged_caddy" <<CADDY
+
+$caddy_marker
+$host {
+    handle /max/webhook {
+        reverse_proxy 127.0.0.1:8097
+    }
+    handle {
+        respond 404
+    }
+}
+CADDY
+    caddy validate --config "$staged_caddy" --adapter caddyfile ||
+        fail 'Caddy отклонил добавление маршрута. Текущий Caddyfile сохранён.'
+    mv -fT -- "$staged_caddy" "$caddy_file"
+    if ! systemctl reload caddy; then
+        mv -fT -- "$backup_caddy" "$caddy_file"
+        fail 'Caddy не применил маршрут. Восстановлен предыдущий Caddyfile.'
+    fi
+)
+
 install -m 0644 optiki-max.service /etc/systemd/system/optiki-max.service
 systemctl daemon-reload
 systemctl enable optiki-max.service
@@ -150,14 +205,26 @@ for attempt in 1 2 3 4 5; do
     sleep 1
 done
 
-apply_site
-install -d -m 0755 /etc/letsencrypt/renewal-hooks/deploy
-printf '#!/bin/sh\nnginx -t && systemctl reload nginx\n' > /etc/letsencrypt/renewal-hooks/deploy/optiki-max-nginx
-chmod 0755 /etc/letsencrypt/renewal-hooks/deploy/optiki-max-nginx
+attempts=1
+if [[ $proxy == caddy ]]; then
+    configure_caddy
+    printf 'Caddy принял конфигурацию. Проверяю HTTPS, выпуск сертификата может занять время.\n'
+    attempts=12
+else
+    configure_nginx
+fi
 
-status=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' --connect-timeout 8 --max-time 12 \
-    -X POST "$hook_url")
-[[ $status == 403 ]] || fail "Вебхук по HTTPS вернул неожиданный статус: $status"
+for ((attempt=1; attempt<=attempts; attempt++)); do
+    if headers=$(curl --silent --show-error --dump-header - --output /dev/null --connect-timeout 3 --max-time 5 \
+        -X POST "$hook_url" 2>&1) && grep -qi '^X-Optiki-Max-Webhook: ready' <<< "$headers"; then
+        break
+    fi
+    if ((attempt == attempts)); then
+        printf '%s\n' "$headers" | sed -n '/^HTTP\//p; /^curl:/p' >&2
+        fail "Вебхук по HTTPS не дошёл до сервиса. Журнал: journalctl -u $proxy -n 30 --no-pager"
+    fi
+    sleep 3
+done
 python3 /opt/optiki-max/max_bot.py subscribe --config "$config"
 printf '\nВебхук работает по адресу %s\n' "$hook_url"
 printf 'Команда обновления: sudo bash /opt/optiki-max-src/update-server.sh\n'
