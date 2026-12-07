@@ -5,8 +5,10 @@ fail() { printf '%s\n' "$*" >&2; exit 1; }
 
 host=${1:-}
 expected_ip=${2:-}
+change_webhook=${3:-}
 [[ $host =~ ^([a-zA-Z0-9][a-zA-Z0-9-]*\.)+[a-zA-Z]{2,}$ &&
    $expected_ip =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || fail 'Укажи домен и IPv4-адрес VPS.'
+[[ $# -le 3 && ( -z $change_webhook || $change_webhook == --change-webhook ) ]] || fail 'Неизвестный параметр установки.'
 [[ $EUID -eq 0 ]] || fail 'Для установки небольшого сервиса запусти скрипт от root.'
 [[ -r /etc/os-release ]] || fail 'На сервере не удалось определить дистрибутив Linux.'
 source /etc/os-release
@@ -15,10 +17,10 @@ systemd_version=$(systemctl --version | awk 'NR == 1 {print $2}')
 [[ $systemd_version =~ ^[0-9]+$ && $systemd_version -ge 247 ]] || fail 'Сервису требуется systemd версии 247 или новее.'
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 
-# getent also sees the VPS hostname's local loopback entry from /etc/hosts.
-actual_ip=$({ getent ahostsv4 "$host" || true; } | awk '$1 !~ /^127[.]/ {print $1}' | sort -u)
+# The DNS lookup must not fall back to a provider hostname in /etc/hosts.
+actual_ip=$({ getent -s dns ahostsv4 "$host" || true; } | awk '$1 !~ /^127[.]/ {print $1}' | sort -u)
 [[ $actual_ip == "$expected_ip" ]] ||
-    fail "Адреса $host на сервере: ${actual_ip:-пустой результат}. Ожидается $expected_ip."
+    fail "Публичная A-запись $host: ${actual_ip:-пустой результат}. Ожидается $expected_ip."
 
 listeners=$(ss -H -ltnp '( sport = :80 or sport = :443 )')
 proxy=nginx
@@ -87,20 +89,30 @@ hook_url="https://${host}/max/webhook"
 config=/etc/optiki-max/config.json
 install -d -m 0755 /opt/optiki-max
 install -d -m 0700 /etc/optiki-max
-install -m 0644 max-api-ca.pem /opt/optiki-max/max-api-ca.pem
-install -m 0644 max_bot.py /opt/optiki-max/max_bot.py
+previous_host=''
 if [[ -f $config ]]; then
-    python3 - "$config" "$hook_url" <<'PY'
+    previous_url=$(python3 - "$config" <<'PY'
 import json
 import sys
 
 with open(sys.argv[1]) as file:
-    if json.load(file)["url"] != sys.argv[2]:
-        sys.exit("В текущей конфигурации указан другой вебхук. Проверь /etc/optiki-max/config.json.")
+    print(json.load(file)["url"])
 PY
+    )
+    if [[ $previous_url != "$hook_url" ]]; then
+        [[ $change_webhook == --change-webhook && $proxy == caddy ]] ||
+            fail 'Для смены адреса в сохранённой конфигурации Caddy добавь --change-webhook.'
+        previous_host=${previous_url#https://}
+        previous_host=${previous_host%/max/webhook}
+        [[ $previous_host =~ ^([a-zA-Z0-9][a-zA-Z0-9-]*\.)+[a-zA-Z]{2,}$ ]] ||
+            fail 'Сохранённый HTTPS-адрес нужно проверить вручную.'
+        python3 max_bot.py subscribe --config "$config" --webhook-url "$hook_url" --check-only
+    fi
 else
-    printf '%s\n' "$hook_url" | python3 /opt/optiki-max/max_bot.py configure --config "$config"
+    printf '%s\n' "$hook_url" | python3 max_bot.py configure --config "$config"
 fi
+install -m 0644 max-api-ca.pem /opt/optiki-max/max-api-ca.pem
+install -m 0644 max_bot.py /opt/optiki-max/max_bot.py
 
 apply_nginx_site() {
     local had_site=0
@@ -161,6 +173,21 @@ NGINX
     chmod 0755 /etc/letsencrypt/renewal-hooks/deploy/optiki-max-nginx
 )
 
+caddy_site() {
+    local domain=$1
+    cat <<CADDY
+$marker ($domain)
+$domain {
+    handle /max/webhook {
+        reverse_proxy 127.0.0.1:8097
+    }
+    handle {
+        respond 404
+    }
+}
+CADDY
+}
+
 configure_caddy() (
     if grep -Fxq -- "$caddy_marker" "$caddy_file"; then
         caddy validate --config "$caddy_file" --adapter caddyfile
@@ -173,20 +200,26 @@ configure_caddy() (
     trap 'rm -f -- "$staged_caddy" "$backup_caddy"' EXIT
     cp -p -- "$caddy_file" "$backup_caddy"
     cp -p -- "$caddy_file" "$staged_caddy"
-    cat >> "$staged_caddy" <<CADDY
+    if [[ -n $previous_host ]] && grep -Fxq -- "$marker ($previous_host)" "$staged_caddy"; then
+        python3 - "$staged_caddy" "$(caddy_site "$previous_host")" "$(caddy_site "$host")" <<'PY'
+import sys
+from pathlib import Path
 
-$caddy_marker
-$host {
-    handle /max/webhook {
-        reverse_proxy 127.0.0.1:8097
-    }
-    handle {
-        respond 404
-    }
-}
-CADDY
+path = Path(sys.argv[1])
+old = b"\n" + sys.argv[2].encode() + b"\n"
+new = b"\n" + sys.argv[3].encode() + b"\n"
+config = path.read_bytes()
+if config.count(old) != 1:
+    sys.exit("Управляемый блок Caddy изменён вручную. Нужна проверка Caddyfile.")
+path.write_bytes(config.replace(old, new, 1))
+PY
+    else
+        printf '\n' >> "$staged_caddy"
+        caddy_site "$host" >> "$staged_caddy"
+    fi
     caddy validate --config "$staged_caddy" --adapter caddyfile ||
         fail 'Caddy отклонил добавление маршрута. Текущий Caddyfile сохранён.'
+    cmp -s -- "$backup_caddy" "$caddy_file" || fail 'Caddyfile изменился во время установки. Запусти команду повторно.'
     mv -fT -- "$staged_caddy" "$caddy_file"
     if ! systemctl reload caddy; then
         mv -fT -- "$backup_caddy" "$caddy_file"
@@ -224,7 +257,7 @@ for ((attempt=1; attempt<=attempts; attempt++)); do
     fi
     sleep 3
 done
-python3 /opt/optiki-max/max_bot.py subscribe --config "$config"
+python3 /opt/optiki-max/max_bot.py subscribe --config "$config" --webhook-url "$hook_url"
 printf '\nВебхук работает по адресу %s\n' "$hook_url"
 printf 'Команда обновления: sudo bash /opt/optiki-max-src/update-server.sh\n'
 python3 - "$config" <<'PY'

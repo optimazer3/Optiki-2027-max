@@ -7,6 +7,7 @@ import os
 import secrets
 import sqlite3
 import ssl
+import tempfile
 import threading
 import time
 from contextlib import closing
@@ -317,15 +318,19 @@ def webhook_handler(bot, secret):
     return Handler
 
 
-def configure(path):
-    if path.exists():
-        raise ValueError("Файл конфигурации уже существует.")
-    url = input("Публичный HTTPS-адрес вебхука: ").strip()
+def validate_webhook_url(url):
     parts = urlsplit(url)
     if parts.scheme != "https" or not parts.hostname or parts.port is not None or parts.path != WEBHOOK_PATH or (
         parts.username or parts.password or parts.query or parts.fragment
     ):
         raise ValueError(f"Ожидается HTTPS-адрес вида https://example.ru{WEBHOOK_PATH}")
+    return url
+
+
+def configure(path):
+    if path.exists():
+        raise ValueError("Файл конфигурации уже существует.")
+    url = validate_webhook_url(input("Публичный HTTPS-адрес вебхука: ").strip())
     token = getpass.getpass("Токен MAX: ").strip()
     if not token:
         raise ValueError("Пустой токен MAX.")
@@ -354,14 +359,30 @@ def check_api():
     print("HTTPS-соединение с MAX API проверено.")
 
 
-def subscribe(api, settings):
+def subscribe(api, settings, url=None, check_only=False):
+    url = validate_webhook_url(url or settings["url"])
     check_profile(api)
     subscriptions = api.request("/subscriptions").get("subscriptions") or []
-    if any(entry.get("url") != settings["url"] for entry in subscriptions):
+    if any(entry.get("url") != url for entry in subscriptions):
         raise ValueError("У бота уже настроен вебхук на другом адресе. Проверьте действующую интеграцию.")
-    api.request("/subscriptions", {"url": settings["url"], "secret": settings["webhook_secret"],
+    if check_only:
+        return
+    api.request("/subscriptions", {"url": url, "secret": settings["webhook_secret"],
                                   "update_types": UPDATES})
     print("Вебхук MAX подключён.")
+
+
+def save_webhook_url(path, settings, url):
+    pending = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as file:
+            pending = Path(file.name)
+            json.dump({**settings, "url": url}, file, indent=2)
+            file.write("\n")
+        pending.replace(path)
+    finally:
+        if pending is not None:
+            pending.unlink(missing_ok=True)
 
 
 def main():
@@ -370,6 +391,8 @@ def main():
     parser.add_argument("--config", default=Path("config.json"), type=Path)
     parser.add_argument("--database", default=Path("max-support.sqlite3"), type=Path)
     parser.add_argument("--port", default=8097, type=int)
+    parser.add_argument("--webhook-url")
+    parser.add_argument("--check-only", action="store_true")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     try:
@@ -382,7 +405,10 @@ def main():
         settings = json.loads(args.config.read_text(encoding="utf-8"))
         api = MaxAPI(settings["token"])
         if args.command == "subscribe":
-            subscribe(api, settings)
+            url = args.webhook_url or settings["url"]
+            subscribe(api, settings, url, args.check_only)
+            if not args.check_only and url != settings["url"]:
+                save_webhook_url(args.config, settings, url)
             return
         bot = SupportBot(api, args.database, settings["setup_code"])
         handler = webhook_handler(bot, settings["webhook_secret"])
