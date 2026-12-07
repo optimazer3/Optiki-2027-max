@@ -13,6 +13,7 @@ source /etc/os-release
 [[ ${ID:-} == ubuntu || ${ID:-} == debian ]] || fail 'Автоматическая установка поддерживает Ubuntu и Debian.'
 systemd_version=$(systemctl --version | awk 'NR == 1 {print $2}')
 [[ $systemd_version =~ ^[0-9]+$ && $systemd_version -ge 247 ]] || fail 'Сервису требуется systemd версии 247 или новее.'
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 
 actual_ip=$({ getent ahostsv4 "$host" || true; } | awk '{print $1}' | sort -u)
 [[ $actual_ip == "$expected_ip" ]] || fail "DNS на сервере указывает на другой адрес: $actual_ip"
